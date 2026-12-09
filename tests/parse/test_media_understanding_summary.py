@@ -340,6 +340,58 @@ async def test_provider_failure_returns_empty_summary(monkeypatch):
     assert result == {"name": "clip.mp4", "summary": ""}
 
 
+@pytest.mark.parametrize("media_type", ["image", "audio", "video"])
+async def test_offline_media_model_failure_degrades_and_records_one_metric(monkeypatch, media_type):
+    from openviking.models.model_error import ModelError, ModelErrorKind
+    from openviking.utils.model_aimd import ModelRecoveryExhausted, offline_model_scope
+
+    error = ModelRecoveryExhausted(ModelError(ModelErrorKind.RATE_LIMIT_ERROR, "429"))
+    client = _MediaVLM()
+    client.get_media_completion_async = AsyncMock(side_effect=error)
+    client.get_vision_completion_async = AsyncMock(side_effect=error)
+    fs = _FS(_jpeg_bytes(2, 2) if media_type == "image" else b"media")
+    monkeypatch.setattr(media_utils, "get_viking_fs", lambda: fs)
+    monkeypatch.setattr(media_utils, "get_openviking_config", lambda: _config(client))
+    degraded = []
+    monkeypatch.setattr(
+        "openviking.metrics.datasources.ResourceIngestionEventDataSource.record_summary_degraded",
+        lambda **event: degraded.append(event),
+    )
+    filename = {"image": "test.jpg", "audio": "test.mp3", "video": "test.mp4"}[media_type]
+    generator = getattr(media_utils, f"generate_{media_type}_summary")
+    with offline_model_scope():
+        result = await generator(f"viking://resources/{filename}", filename, vlm=client)
+    assert result["name"] == filename
+    assert [(event["summary_type"], event["error_code"]) for event in degraded] == [
+        (media_type, "rate_limit_error")
+    ]
+
+
+@pytest.mark.parametrize("error_type", [TimeoutError, ConnectionError])
+async def test_offline_image_storage_failure_never_degrades_as_a_model_error(
+    monkeypatch, error_type
+):
+    from openviking.utils.model_aimd import offline_model_scope
+
+    client = _ImageVLM()
+    client.get_vision_completion_async = AsyncMock(return_value="summary")
+    fs = _FS(_jpeg_bytes(2, 2))
+    fs.read_file_bytes = AsyncMock(side_effect=error_type("storage unavailable"))
+    monkeypatch.setattr(media_utils, "get_viking_fs", lambda: fs)
+    monkeypatch.setattr(media_utils, "get_openviking_config", lambda: _config(client))
+    degraded = []
+    monkeypatch.setattr(
+        "openviking.metrics.datasources.ResourceIngestionEventDataSource.record_summary_degraded",
+        lambda **event: degraded.append(event),
+    )
+    with offline_model_scope(), pytest.raises(error_type):
+        await media_utils.generate_image_summary(
+            "viking://resources/test.jpg", "test.jpg", vlm=client
+        )
+    client.get_vision_completion_async.assert_not_awaited()
+    assert degraded == []
+
+
 def test_refusal_provider_output_is_rejected():
     for raw in (
         "Unable to analyze this media.",

@@ -39,6 +39,7 @@ async def test_offline_resources_share_queue_and_online_calls_keep_existing_beha
 
     monkeypatch.setattr(VLMConfig, "get_completion_async", invoke)
     monkeypatch.setattr("openviking.utils.model_aimd.MODEL_RATE_LIMIT_COOLDOWN_SECONDS", 0)
+    monkeypatch.setattr("openviking.utils.model_aimd.MODEL_RATE_LIMIT_PROBE_SECONDS", 0)
     monkeypatch.setattr("openviking.utils.model_retry.rate_limit_retry_delay", lambda _: 0)
     try:
         with pytest.raises(ModelError):

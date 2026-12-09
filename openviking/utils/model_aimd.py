@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Awaitable, Callable, TypeVar
+from typing import Callable
 
 from openviking.models.model_error import ModelError, ModelErrorKind, model_error_kind
 from openviking.utils.exceptions import AllCredentialsFailedError
@@ -21,15 +21,47 @@ from openviking_cli.utils import get_logger
 logger = get_logger(__name__)
 
 MODEL_RATE_LIMIT_COOLDOWN_SECONDS = 1.0
+MODEL_RATE_LIMIT_PROBE_SECONDS = 5.0
+MODEL_RATE_LIMIT_NO_SUCCESS_SECONDS = 60.0
+
+
+def explicit_model_error_kind(error: BaseException) -> ModelErrorKind | None:
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        kind = getattr(error, "kind", None)
+        if isinstance(kind, ModelErrorKind):
+            return kind
+        if isinstance(error, (ModelError, AllCredentialsFailedError)):
+            return model_error_kind(error) or ModelErrorKind.UNKNOWN
+        error = error.__cause__
+    return None
+
+
+def record_summary_degradation(
+    error: Exception, *, summary_type: str, account_id: str | None = None
+) -> None:
+    try:
+        from openviking.metrics.datasources import ResourceIngestionEventDataSource
+
+        kind = explicit_model_error_kind(error)
+        if kind is not None:
+            ResourceIngestionEventDataSource.record_summary_degraded(
+                summary_type=summary_type, error_code=kind.value, account_id=account_id
+            )
+    except Exception:
+        logger.debug("Summary degradation metric unavailable")
+
 
 # Inherited by credential and hybrid component calls, including asyncio.to_thread.
 skip_rate_limit_backoff: ContextVar[bool] = ContextVar("skip_rate_limit_backoff", default=False)
 raise_semantic_model_errors: ContextVar[bool] = ContextVar(
     "raise_semantic_model_errors", default=False
 )
-offline_vlm_calls: ContextVar[bool] = ContextVar("offline_vlm_calls", default=False)
+offline_model_calls: ContextVar[bool] = ContextVar("offline_model_calls", default=False)
+# Compatibility for internal observers that still use the former VLM-specific name.
+offline_vlm_calls = offline_model_calls
 model_request_audit: ContextVar[dict | None] = ContextVar("model_request_audit", default=None)
-T = TypeVar("T")
 
 
 def record_model_request(
@@ -82,20 +114,20 @@ def record_model_request(
             "rate_type": rate_type,
             "provider_code": provider_code,
         }
-        logger.info("model_request %s", json.dumps(row, ensure_ascii=False))
+        logger.debug("model_request %s", json.dumps(row, ensure_ascii=False))
     except Exception:
         logger.info("model_request audit_unavailable=true")
 
 
 @contextmanager
 def offline_model_scope():
-    token = offline_vlm_calls.set(True)
+    token = offline_model_calls.set(True)
     errors = raise_semantic_model_errors.set(True)
     try:
         yield
     finally:
         raise_semantic_model_errors.reset(errors)
-        offline_vlm_calls.reset(token)
+        offline_model_calls.reset(token)
 
 
 def all_routes_rate_limited(exc: BaseException) -> bool:
@@ -204,20 +236,18 @@ class ModelRateLimited(ModelError):
 
 
 class ModelRecoveryExhausted(ModelRateLimited):
-    """The same job failed three actual attempts started at window one."""
+    """A window-one request still failed after a minute without model success."""
 
     def __init__(self, cause: Exception):
         super().__init__(cause)
-        self.message = f"Model rate limit recovery exhausted at concurrency 1: {cause}"
+        self.message = (
+            f"Model rate limit recovery exhausted after 60 seconds without model success: {cause}"
+        )
         self.args = (self.message,)
 
 
-class ModelCallDeferred(Exception):
-    """A reserved permit became stale before its model call started."""
-
-
 class ModelAimd:
-    """Owned by one QueueFS worker loop. Each permit carries an epoch."""
+    """Congestion window shared by one effective model resource."""
 
     def __init__(
         self,
@@ -234,11 +264,12 @@ class ModelAimd:
         self._last_rate_type = "none"
         self._last_provider_code = "none"
         self.cooldown_until = 0.0
+        self._last_success_at: float | None = None
+        self._first_rate_limit_at: float | None = None
+        self._probing = False
         self._epoch = 0
         self._active = 0
         self._successes = 0
-        self._changed = asyncio.Event()
-        self._loop = None
         logger.info(
             "model_aimd event=initialize role=%s epoch=0 old_limit=0 new_limit=%d "
             "reason=configured_ceiling model_name=%s provider=%s",
@@ -252,16 +283,25 @@ class ModelAimd:
     def cooling_down(self) -> bool:
         return time.monotonic() < self.cooldown_until
 
-    def attempt(self, requeues: int) -> "ModelAttempt":
-        return ModelAttempt(self, requeues)
+    def no_success_seconds(self, *, at: float | None = None) -> float:
+        anchor = self._last_success_at
+        if anchor is None:
+            anchor = self._first_rate_limit_at
+        if anchor is None:
+            return 0.0
+        return max(0.0, (time.monotonic() if at is None else at) - anchor)
 
-    def try_attempt(self, requeues: int) -> "ModelAttempt | None":
-        if self.cooling_down or self._active >= self.limit:
-            return None
-        attempt = self.attempt(requeues)
-        self._active += 1
-        attempt._reserved_epoch = self._epoch
-        return attempt
+    def recovery_exhausted(self, start_window: int, started_at: float) -> bool:
+        return (
+            start_window == 1
+            and self.no_success_seconds(at=started_at) >= MODEL_RATE_LIMIT_NO_SUCCESS_SECONDS
+        )
+
+    def _probe_started(self) -> None:
+        if self.limit == 1 and self._probing:
+            self.cooldown_until = max(
+                self.cooldown_until, time.monotonic() + MODEL_RATE_LIMIT_PROBE_SECONDS
+            )
 
     def configure(self, ceiling: int) -> None:
         old_limit = self.limit
@@ -281,39 +321,16 @@ class ModelAimd:
                 json.dumps(self.provider),
             )
 
-    def _notify(self) -> None:
-        self._changed.set()
-        self._changed = asyncio.Event()
-
-    async def _acquire(self, attempt: "ModelAttempt") -> int:
-        loop = asyncio.get_running_loop()
-        if self._loop is not loop:
-            self._loop = loop
-            self._changed = asyncio.Event()
-        while True:
-            if attempt.error is not None:
-                raise ModelRateLimited(attempt.error) from attempt.error
-            delay = self.cooldown_until - time.monotonic()
-            if delay <= 0 and self._active < self.limit:
-                self._active += 1
-                return self._epoch
-            if delay <= 0:
-                await self._changed.wait()
-            else:
-                try:
-                    await asyncio.wait_for(self._changed.wait(), timeout=delay)
-                except asyncio.TimeoutError:
-                    pass
-
     def _limited(
         self,
         epoch: int,
         requeues: int,
         *,
         cause: BaseException | None = None,
-        floor_failures: int = 0,
-    ) -> None:
+    ) -> float:
         rate_type, provider_code = rate_limit_details(cause)
+        if self._first_rate_limit_at is None:
+            self._first_rate_limit_at = time.monotonic()
         # Window values can recur after growth; generations identify stale feedback.
         if epoch != self._epoch:
             logger.info(
@@ -330,18 +347,17 @@ class ModelAimd:
                 json.dumps(self.model_name),
                 json.dumps(self.provider),
             )
-            return
+            return 0.0
         old_limit = self.limit
         self.limit = max(1, old_limit // 2)
+        self._probing = self.limit == 1
         self._epoch += 1
         self._successes = 0
         self._last_rate_type = rate_type
         self._last_provider_code = provider_code
-        cooldown = MODEL_RATE_LIMIT_COOLDOWN_SECONDS
-        if floor_failures:
-            from openviking.utils.model_retry import rate_limit_retry_delay
-
-            cooldown = rate_limit_retry_delay(floor_failures)
+        cooldown = (
+            MODEL_RATE_LIMIT_PROBE_SECONDS if self.limit == 1 else MODEL_RATE_LIMIT_COOLDOWN_SECONDS
+        )
         self.cooldown_until = time.monotonic() + cooldown
         logger.info(
             "model_aimd event=decrease role=%s epoch=%d old_limit=%d new_limit=%d "
@@ -359,8 +375,14 @@ class ModelAimd:
             json.dumps(self.model_name),
             json.dumps(self.provider),
         )
+        return cooldown
 
     def _succeeded(self, epoch: int) -> None:
+        self._last_success_at = time.monotonic()
+        self._first_rate_limit_at = None
+        if epoch == self._epoch and self.limit == 1:
+            self._probing = False
+            self.cooldown_until = 0.0
         # Growth keeps this epoch so outstanding rate-limit feedback stays valid.
         if epoch == self._epoch and self.limit < self.ceiling:
             self._successes += 1
@@ -368,6 +390,8 @@ class ModelAimd:
                 old_limit = self.limit
                 success_credit = self._successes
                 self.limit += 1
+                if old_limit == 1:
+                    self.cooldown_until = 0.0
                 self._successes = 0
                 logger.info(
                     "model_aimd event=increase role=%s epoch=%d old_limit=%d new_limit=%d "
@@ -385,61 +409,8 @@ class ModelAimd:
                 )
 
 
-class ModelAttempt:
-    """Stop admitting new calls from a delivery when any of its calls hits 429."""
-
-    def __init__(self, controller: ModelAimd, requeues: int):
-        self._controller = controller
-        self._requeues = requeues
-        self.floor_failures = 0
-        self.error: Exception | None = None
-        self._reserved_epoch: int | None = None
-
-    def release(self) -> None:
-        if self._reserved_epoch is not None:
-            self._reserved_epoch = None
-            self._controller._active -= 1
-            self._controller._notify()
-
-    async def call(self, invoke: Callable[..., Awaitable[T]], *args, **kwargs) -> T:
-        window = self._controller
-        if self._reserved_epoch is None:
-            epoch = await window._acquire(self)
-        else:
-            epoch = self._reserved_epoch
-            if window.cooling_down or epoch != window._epoch or window._active > window.limit:
-                self.release()
-                raise ModelCallDeferred()
-            self._reserved_epoch = None
-        start_window = window.limit
-        token = skip_rate_limit_backoff.set(True)
-        try:
-            result = await invoke(*args, **kwargs)
-        except Exception as exc:
-            if all_routes_rate_limited(exc):
-                if self.error is None:
-                    self.error = exc
-                if start_window == 1:
-                    self.floor_failures += 1
-                window._limited(
-                    epoch,
-                    self._requeues,
-                    cause=exc,
-                    floor_failures=self.floor_failures if start_window == 1 else 0,
-                )
-                raise ModelRateLimited(exc) from exc
-            raise
-        else:
-            window._succeeded(epoch)
-            return result
-        finally:
-            skip_rate_limit_backoff.reset(token)
-            window._active -= 1
-            window._notify()
-
-
 @dataclass(eq=False)
-class _VLMJob:
+class _ModelJob:
     loop: asyncio.AbstractEventLoop
     future: asyncio.Future
     invoke: Callable | None
@@ -449,7 +420,7 @@ class _VLMJob:
     timer: asyncio.TimerHandle | None = None
     wake_scheduled: bool = False
     requeues: int = 0
-    floor_failures: int = 0
+    started_at: float = 0.0
     start_epoch: int = 0
     start_window: int = 0
     job_id: int = 0
@@ -460,7 +431,7 @@ class _AdmissionChanged(Exception):
     """A foreign loop delayed starting a reserved call past a window change."""
 
 
-class OfflineVLMQueue:
+class OfflineModelQueue:
     """One bounded model queue; each HTTP call stays on its submitting loop.
 
     The lock protects only dispatch state. No model call or await runs under it.
@@ -479,7 +450,7 @@ class OfflineVLMQueue:
         self._lock = threading.RLock()
         self._waiting = deque()
         self._ready = deque()
-        self._jobs: set[_VLMJob] = set()
+        self._jobs: set[_ModelJob] = set()
         self._admitted = 0
         self._closed = False
         self._sequence = 0
@@ -492,7 +463,7 @@ class OfflineVLMQueue:
 
     async def call(self, invoke, *args, **kwargs):
         loop = asyncio.get_running_loop()
-        job = _VLMJob(loop, loop.create_future(), partial(invoke, *args, **kwargs))
+        job = _ModelJob(loop, loop.create_future(), partial(invoke, *args, **kwargs))
         job.requested_max_tokens = kwargs.get("max_tokens")
         with self._lock:
             if self._closed:
@@ -608,6 +579,8 @@ class OfflineVLMQueue:
                 ):
                     raise _AdmissionChanged()
                 job.start_window = self.window.limit
+                job.started_at = time.monotonic()
+                self.window._probe_started()
             audit_token = model_request_audit.set(
                 {
                     "resource": self.window.role,
@@ -629,7 +602,9 @@ class OfflineVLMQueue:
         result, error = None, None
         try:
             result = task.result()
-        except BaseException as exc:
+        except asyncio.CancelledError as exc:
+            error = exc
+        except Exception as exc:
             error = exc
         with self._lock:
             job.task = None
@@ -640,22 +615,15 @@ class OfflineVLMQueue:
                 job.state = "ready"
                 self._ready.appendleft(job)
             elif isinstance(error, Exception) and all_routes_rate_limited(error):
-                if job.start_window == 1:
-                    job.floor_failures += 1
-                self.window._limited(
-                    job.start_epoch,
-                    job.requeues,
-                    cause=error,
-                    floor_failures=job.floor_failures if job.start_window == 1 else 0,
-                )
+                self.window._limited(job.start_epoch, job.requeues, cause=error)
                 job.requeues += 1
-                if job.floor_failures >= 3:
+                if self.window.recovery_exhausted(job.start_window, job.started_at):
                     logger.info(
-                        "model_job event=exhausted resource=%s job=%d attempts=%d floor_failures=%d",
+                        "model_job event=exhausted resource=%s job=%d attempts=%d no_success_seconds=%.3f",
                         self.window.role,
                         job.job_id,
                         job.requeues,
-                        job.floor_failures,
+                        self.window.no_success_seconds(),
                     )
                     exhausted = ModelRecoveryExhausted(error)
                     exhausted.__cause__ = error
@@ -665,12 +633,12 @@ class OfflineVLMQueue:
                     self._ready.append(job)
                     logger.info(
                         "model_job event=requeue resource=%s job=%d attempt=%d start_window=%d "
-                        "floor_failures=%d completed_before=%d",
+                        "no_success_seconds=%.3f completed_before=%d",
                         self.window.role,
                         job.job_id,
                         job.requeues,
                         job.start_window,
-                        job.floor_failures,
+                        self.window.no_success_seconds(),
                         self._completed,
                     )
             elif error is not None:
@@ -678,7 +646,7 @@ class OfflineVLMQueue:
             else:
                 self.window._succeeded(job.start_epoch)
                 self._completed += 1
-                logger.info(
+                logger.debug(
                     "model_job event=success resource=%s job=%d retries=%d completed=%d",
                     self.window.role,
                     job.job_id,
@@ -731,3 +699,7 @@ class OfflineVLMQueue:
             for job in tuple(self._jobs):
                 self._post(job, job.future.cancel)
                 self._cancel(job)
+
+
+# Retain the internal VLM name while both offline model roles share one scheduler.
+OfflineVLMQueue = OfflineModelQueue

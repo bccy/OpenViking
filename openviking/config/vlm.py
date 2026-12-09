@@ -16,7 +16,7 @@ from openviking.config.account_config import AccountConfig
 from openviking.config.manager import ConfigChangeEvent, RuntimeConfigManager
 from openviking.config.scope import ScopeKind
 from openviking.models.vlm.token_usage import TokenUsageTracker
-from openviking.utils.model_aimd import OfflineVLMQueue, offline_vlm_calls
+from openviking.utils.model_aimd import OfflineVLMQueue, offline_model_calls
 from openviking_cli.utils.config import get_openviking_config
 from openviking_cli.utils.config.open_viking_config import OpenVikingConfig
 from openviking_cli.utils.config.vlm_config import VLMConfig
@@ -333,7 +333,7 @@ class AccountVLMProvider:
         resource = await self._borrow(handle._account_id, handle._role)
         handle._refresh(resource)
         try:
-            if offline_vlm_calls.get():
+            if offline_model_calls.get():
                 queue = self._offline_queue_for(resource)
                 return await queue.call(getattr(resource.config, method), *args, **kwargs)
             return await getattr(resource.config, method)(*args, **kwargs)

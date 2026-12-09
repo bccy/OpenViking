@@ -207,6 +207,47 @@ async def test_resource_cancellation_stops_own_model_jobs_without_stopping_sched
         await asyncio.gather(pending, return_exceptions=True)
 
 
+async def test_semantic_processor_binds_offline_model_scope():
+    from openviking.storage.queuefs.process_result import ProcessResult
+    from openviking.storage.queuefs.semantic_processor import SemanticProcessor
+    from openviking.utils.model_aimd import offline_model_calls, raise_semantic_model_errors
+
+    processor = object.__new__(SemanticProcessor)
+
+    async def process(data, lock):
+        assert offline_model_calls.get() and raise_semantic_model_errors.get()
+        return ProcessResult.success()
+
+    processor._on_dequeue = process
+    await processor.on_dequeue({})
+    assert not offline_model_calls.get() and not raise_semantic_model_errors.get()
+
+
+async def test_file_model_exhaustion_degrades_and_records_metric(monkeypatch):
+    from openviking.models.model_error import ModelError, ModelErrorKind
+    from openviking.utils.model_aimd import ModelRecoveryExhausted
+
+    root = "viking://resources/degraded"
+    fs = _FakeVikingFS({root: [{"name": "a.txt", "isDir": False}]})
+    monkeypatch.setattr("openviking.storage.queuefs.semantic_executor.get_viking_fs", lambda: fs)
+    _patch_semantic_config(monkeypatch)
+    degraded = []
+    monkeypatch.setattr(
+        "openviking.metrics.datasources.ResourceIngestionEventDataSource.record_summary_degraded",
+        lambda **event: degraded.append(event),
+    )
+
+    class Processor(_FakeProcessor):
+        async def _generate_single_file_summary(self, file_path, **kwargs):
+            raise ModelRecoveryExhausted(ModelError(ModelErrorKind.RATE_LIMIT_ERROR, "429"))
+
+    ctx = RequestContext(user=UserIdentifier("acc1", "user1"), role=Role.USER)
+    await SemanticTreeExecutor(Processor(), "resource", 1, ctx, skip_vectorization=True).run(root)
+    assert degraded == [
+        {"summary_type": "file", "error_code": "rate_limit_error", "account_id": "acc1"}
+    ]
+
+
 @pytest.mark.asyncio
 async def test_semantic_executor_stats_collects_nodes(monkeypatch):
     root_uri = "viking://resources/root"
